@@ -6,6 +6,8 @@ Supports conversation memory and slash commands.
 """
 
 import asyncio
+import base64
+import hashlib
 import json
 import logging
 import os
@@ -48,6 +50,18 @@ RATE_LIMIT_WINDOW_SECONDS = 60
 HEARTBEAT_FILE = "/tmp/ollama-signal-bot.heartbeat"
 CONFIG_FILE = "/app/data/config.json"
 HISTORY_DB_FILE = "/app/data/history.db"
+
+# Voice interaction (STT/TTS). Empty URLs mean voice is disabled.
+DEFAULT_STT_URL = os.getenv("STT_URL", "")
+DEFAULT_TTS_URL = os.getenv("TTS_URL", "")
+AUDIO_CONTENT_TYPE_PREFIX = "audio/"          # Signal voice notes (ogg/opus, m4a/aac, ...)
+MAX_AUDIO_SECONDS = 120                       # cap transcription work per voice note
+MAX_SPOKEN_CHARS = 800                        # cap spoken reply length (voice notes should be concise)
+# Audio content types we attempt to transcribe (Signal uses ogg/opus or m4a/aac).
+SUPPORTED_AUDIO_TYPES = {
+    "audio/ogg", "audio/opus", "audio/mpeg", "audio/mp4", "audio/aac",
+    "audio/m4a", "audio/x-m4a", "audio/wav", "audio/x-wav", "audio/amr",
+}
 WEBUI_TOKEN_FILE = "/app/data/webui-token"
 WEBUI_PORT = 8000  # internal web UI port (host mapping set in docker-compose.yml)
 
@@ -145,6 +159,39 @@ def format_for_signal(text: str) -> str:
 
 
 
+def split_sentences(text: str) -> list[str]:
+    """Split text into sentences for incremental TTS synthesis.
+
+    Splits on sentence-ending punctuation followed by whitespace, keeping the
+    punctuation. Falls back to the whole string if no sentence breaks exist.
+    """
+    text = text.strip()
+    if not text:
+        return []
+    parts = re.split(r"(?<=[.!?])\s+", text)
+    return [p.strip() for p in parts if p.strip()]
+
+
+def truncate_spoken(text: str, limit: int = MAX_SPOKEN_CHARS) -> str:
+    """Trim text for spoken output to keep voice notes concise.
+
+    Prefers cutting at the last sentence boundary within the limit; otherwise
+    hard-truncates at a word boundary and appends an ellipsis.
+    """
+    if len(text) <= limit:
+        return text
+    window = text[:limit]
+    # Try to end on a complete sentence.
+    sentences = split_sentences(window)
+    if len(sentences) > 1:
+        trimmed = " ".join(sentences[:-1]).strip()
+        if trimmed:
+            return trimmed
+    # Otherwise cut at the last space and add an ellipsis.
+    cut = window.rsplit(" ", 1)[0].strip()
+    return (cut or window).rstrip() + "…"
+
+
 class OllamaSignalBot:
     """Signal bot that interfaces with Ollama via signal-cli-rest-api."""
 
@@ -163,6 +210,8 @@ class OllamaSignalBot:
         top_k: int = DEFAULT_TOP_K,
         config_file: str = CONFIG_FILE,
         history_db_file: str = HISTORY_DB_FILE,
+        stt_url: str = DEFAULT_STT_URL,
+        tts_url: str = DEFAULT_TTS_URL,
     ):
         self.phone_number = phone_number
         self.signal_api_url = signal_api_url.rstrip("/")
@@ -177,6 +226,8 @@ class OllamaSignalBot:
         self.max_history = MAX_HISTORY
         self.config_file = config_file
         self.history_db_file = history_db_file
+        self.stt_url = stt_url.rstrip("/") if stt_url else ""
+        self.tts_url = tts_url.rstrip("/") if tts_url else ""
         self.total_prompt_tokens = 0
         self.total_completion_tokens = 0
 
@@ -201,6 +252,9 @@ class OllamaSignalBot:
         self.conversations: dict[str, list[dict]] = defaultdict(list)
         # Per-user verbose mode (off by default)
         self.verbose_users: set[str] = set()
+        # Per-user voice mode: "echo" (reply as voice to voice, default),
+        # "off" (always text), or "always" (always reply as voice).
+        self.voice_users: dict[str, str] = {}
         # Per-sender message timestamps for rate limiting
         self._message_times: dict[str, list[float]] = defaultdict(list)
         # Last received message (for status/monitoring)
@@ -296,6 +350,10 @@ class OllamaSignalBot:
             self.allowed_senders = self._str_to_senders(config["allowed_senders"])
         if "allowed_admins" in config:
             self.allowed_admins = self._str_to_senders(config["allowed_admins"])
+        if "stt_url" in config:
+            self.stt_url = str(config["stt_url"]).strip().rstrip("/")
+        if "tts_url" in config:
+            self.tts_url = str(config["tts_url"]).strip().rstrip("/")
 
     def get_runtime_config(self) -> dict:
         """Return the runtime-mutable settings as a JSON-serializable dict."""
@@ -311,6 +369,8 @@ class OllamaSignalBot:
             "max_history": self.max_history,
             "allowed_senders": self._senders_to_str(self.allowed_senders),
             "allowed_admins": self._senders_to_str(self.allowed_admins),
+            "stt_url": self.stt_url,
+            "tts_url": self.tts_url,
         }
 
     def apply_runtime_config(self, config: dict) -> None:
@@ -343,6 +403,11 @@ class OllamaSignalBot:
             url = str(config["ollama_url"]).strip()
             if not url.startswith(("http://", "https://")):
                 raise ValueError("Ollama URL must start with http:// or https://")
+        for key in ("stt_url", "tts_url"):
+            if key in config and str(config[key]).strip():
+                url = str(config[key]).strip()
+                if not url.startswith(("http://", "https://")):
+                    raise ValueError(f"{key} must start with http:// or https:// (or be empty)")
         self._apply_config(config)
         self.save_runtime_config()
 
@@ -521,7 +586,7 @@ class OllamaSignalBot:
 
     # ── Ollama API helpers ──────────────────────────────────────────
 
-    async def query_ollama(self, sender: str, prompt: str) -> str:
+    async def query_ollama(self, sender: str, prompt: str, voice: bool = False) -> str:
         """Query Ollama using the chat endpoint with conversation history."""
         if not self.ollama_model:
             return (
@@ -541,10 +606,17 @@ class OllamaSignalBot:
                 self.conversations[sender] = self.conversations[sender][-(self.max_history * 2):]
 
             url = f"{self.ollama_url}/api/chat"
+            system = self.system_prompt
+            if voice:
+                # Nudge the model toward short, speakable answers on voice turns.
+                system += (
+                    "\n\nThe user sent a voice note. Reply briefly and "
+                    "conversationally, as if speaking aloud — 1 to 3 sentences."
+                )
             payload = {
                 "model": self.ollama_model,
                 "messages": [
-                    {"role": "system", "content": self.system_prompt},
+                    {"role": "system", "content": system},
                     *self.conversations[sender],
                 ],
                 "stream": False,
@@ -656,6 +728,7 @@ class OllamaSignalBot:
             "/maxhistory — Show max history limit\n"
             "/maxhistory <n> — Set max history to n pairs\n"
             "/verbose — Toggle telemetry on responses\n"
+            "/voice — Voice mode (echo/off/always)\n"
             "/recent — Show recent conversation messages\n"
             "/config — Show current settings"
         )
@@ -901,6 +974,7 @@ class OllamaSignalBot:
             senders = ", ".join(sorted(self.allowed_senders))
 
         verbose = "on" if sender in self.verbose_users else "off"
+        voice = self.voice_users.get(sender, "echo") if self._voice_enabled() else "disabled"
 
         prompt = self.system_prompt
         if len(prompt) > 120:
@@ -912,7 +986,8 @@ class OllamaSignalBot:
             f"  System prompt: {prompt}\n"
             f"  Allowed senders: {senders}\n"
             f"  Max history: {self.max_history} pairs\n"
-            f"  Verbose (you): {verbose}"
+            f"  Verbose (you): {verbose}\n"
+            f"  Voice (you): {voice}"
         )
 
     async def cmd_maxhistory(self, sender: str, args: str) -> str:
@@ -956,6 +1031,38 @@ class OllamaSignalBot:
                 "  • Total response time"
             )
 
+    async def cmd_voice(self, sender: str, args: str) -> str:
+        """Show or set how the bot replies to voice notes."""
+        if not self._voice_enabled():
+            return "🔇 Voice is disabled (no STT/TTS service configured)."
+
+        arg = args.strip().lower()
+        if not arg:
+            mode = self.voice_users.get(sender, "echo")
+            desc = {
+                "echo": "echo (voice note → voice note, text → text)",
+                "off": "off (always reply with text)",
+                "always": "always (reply with voice even to text)",
+            }[mode]
+            return (
+                f"🎤 Voice mode: *{desc}*\n\n"
+                "Usage: /voice <echo|off|always>"
+            )
+
+        if arg not in {"echo", "off", "always"}:
+            return "⚠️ Usage: /voice <echo|off|always>"
+
+        self.voice_users[sender] = arg
+        logger.info(f"Voice mode for {sender} set to '{arg}'")
+        if arg == "echo":
+            self.voice_users.pop(sender, None)  # default; no need to store
+        desc = {
+            "echo": "echo — I'll reply in kind (voice to voice, text to text).",
+            "off": "off — I'll always reply with text.",
+            "always": "always — I'll reply with a voice note, even to text.",
+        }[arg]
+        return f"✅ Voice mode set to *{desc}*"
+
     # ── Command router ──────────────────────────────────────────────
 
     async def handle_command(self, sender: str, text: str) -> str | None:
@@ -979,6 +1086,7 @@ class OllamaSignalBot:
             "/recent": lambda: self.cmd_recent(sender, args),
             "/maxhistory": lambda: self.cmd_maxhistory(sender, args),
             "/verbose": lambda: self.cmd_verbose(sender),
+            "/voice": lambda: self.cmd_voice(sender, args),
             "/heartbeat": lambda: self.cmd_heartbeat(sender),
             "/config": lambda: self.cmd_config(sender),
         }
@@ -1046,6 +1154,155 @@ class OllamaSignalBot:
 
     # ── Message handling ────────────────────────────────────────────
 
+    def _voice_enabled(self) -> bool:
+        """Voice is enabled when both an STT and TTS service are configured."""
+        return bool(self.stt_url and self.tts_url)
+
+    def _find_audio_attachment(self, data_message: dict) -> dict | None:
+        """Return the first supported audio attachment in a dataMessage, if any."""
+        for att in data_message.get("attachments") or []:
+            ctype = (att.get("contentType") or "").lower()
+            if ctype.startswith(AUDIO_CONTENT_TYPE_PREFIX) and ctype in SUPPORTED_AUDIO_TYPES:
+                return att
+        return None
+
+    async def download_attachment(self, attachment_id: str) -> bytes | None:
+        """Download an attachment's bytes from signal-cli-rest-api."""
+        url = f"{self.signal_api_url}/v1/attachments/{attachment_id}"
+        try:
+            response = await self.client.get(url, timeout=60.0)
+            response.raise_for_status()
+            return response.content
+        except Exception as e:
+            logger.error(f"Error downloading attachment {attachment_id}: {e}")
+            return None
+
+    async def transcribe_audio(self, audio: bytes) -> dict | None:
+        """Send audio bytes to the STT service.
+
+        Returns a dict with 'text', 'language', and 'duration' (seconds),
+        or None on failure. 'text' may be empty for unintelligible audio.
+        """
+        if not self.stt_url:
+            return None
+        url = f"{self.stt_url}/transcribe"
+        try:
+            payload = {"audio": base64.b64encode(audio).decode("ascii")}
+            response = await self.client.post(url, json=payload, timeout=120.0)
+            response.raise_for_status()
+            data = response.json()
+            return {
+                "text": (data.get("text") or "").strip(),
+                "language": data.get("language") or "en",
+                "duration": data.get("duration") or 0.0,
+            }
+        except Exception as e:
+            logger.error(f"STT transcription failed: {e}")
+            return None
+
+    async def synthesize_audio(self, text: str, language: str = "en") -> bytes | None:
+        """Send text to the TTS service and return WAV bytes (or None).
+
+        Results are cached on disk (keyed by text + language + voice) so
+        repeated phrases aren't re-synthesized.
+        """
+        if not self.tts_url:
+            return None
+
+        cache_key = hashlib.sha256(
+            f"{language}\0{text}".encode("utf-8")
+        ).hexdigest()
+        cache_path = os.path.join(self._tts_cache_dir(), f"{cache_key}.wav")
+
+        # Serve from cache if present.
+        try:
+            with open(cache_path, "rb") as f:
+                return f.read()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+
+        url = f"{self.tts_url}/synthesize"
+        try:
+            response = await self.client.post(
+                url, json={"text": text, "language": language}, timeout=120.0
+            )
+            response.raise_for_status()
+            b64 = response.json().get("audio")
+            audio = base64.b64decode(b64) if b64 else None
+            if audio:
+                try:
+                    with open(cache_path, "wb") as f:
+                        f.write(audio)
+                except OSError as e:
+                    logger.warning(f"Could not cache TTS audio: {e}")
+            return audio
+        except Exception as e:
+            logger.error(f"TTS synthesis failed: {e}")
+            return None
+
+    def _tts_cache_dir(self) -> str:
+        """Directory for cached TTS audio (next to the history DB)."""
+        base = os.path.dirname(self.history_db_file) or "/tmp"
+        if self.history_db_file == ":memory:":
+            base = "/tmp"
+        path = os.path.join(base, "tts-cache")
+        try:
+            os.makedirs(path, exist_ok=True)
+        except OSError:
+            path = "/tmp"
+        return path
+
+    async def send_voice(self, recipient: str, text: str, audio: bytes):
+        """Send a voice note (WAV) with a text caption via the REST API."""
+        url = f"{self.signal_api_url}/v2/send"
+        payload = {
+            "message": format_for_signal(text),
+            "number": self.phone_number,
+            "recipients": [recipient],
+            "base64_attachments": [
+                "data:audio/wav;base64," + base64.b64encode(audio).decode("ascii")
+            ],
+        }
+        try:
+            response = await self.client.post(url, json=payload)
+            response.raise_for_status()
+        except Exception as e:
+            logger.error(f"Error sending voice note to {recipient}: {e}")
+
+    async def send_voice_streamed(self, recipient: str, spoken: str, caption: str, language: str = "en"):
+        """Synthesize a reply sentence-by-sentence and send voice notes as they
+        become ready, so the first audio reaches the user quickly.
+
+        Only the first voice note carries the text caption (the answer text);
+        subsequent sentences are sent as audio-only follow-ups. Returns True if
+        at least one voice note was sent.
+        """
+        sentences = split_sentences(spoken) or [spoken]
+        sent_any = False
+        for i, sentence in enumerate(sentences):
+            audio = await self.synthesize_audio(sentence, language=language)
+            if not audio:
+                # If even the first chunk fails, let the caller fall back to text.
+                if not sent_any:
+                    return False
+                continue
+            await self.send_voice(recipient, caption if i == 0 else "", audio)
+            sent_any = True
+        return sent_any
+
+    def _should_reply_voice(self, sender: str, is_voice: bool) -> bool:
+        """Decide whether to reply with a voice note based on per-user mode."""
+        if not self._voice_enabled():
+            return False
+        mode = self.voice_users.get(sender, "echo")
+        if mode == "off":
+            return False
+        if mode == "always":
+            return True
+        return is_voice  # echo
+
     async def handle_message(self, envelope: dict):
         """Process a single incoming message."""
         data_message = envelope.get("dataMessage")
@@ -1053,7 +1310,11 @@ class OllamaSignalBot:
             return
 
         message_text = data_message.get("message")
-        if not message_text:
+        attachment = self._find_audio_attachment(data_message) if self._voice_enabled() else None
+        is_voice = attachment is not None
+
+        # Nothing to process: no text and no supported audio attachment.
+        if not message_text and not is_voice:
             return
 
         sender = envelope.get("source", "unknown")
@@ -1066,7 +1327,10 @@ class OllamaSignalBot:
         self.last_message_at = datetime.now(timezone.utc)
         self.last_message_sender = sender
 
-        logger.info(f"Message received from {sender} Message length: {len(message_text)}")
+        logger.info(
+            f"Message received from {sender} "
+            f"({'voice' if is_voice else 'text'}; length: {len(message_text or '')})"
+        )
 
         # Sender allowlist check
         if not self.is_sender_allowed(sender):
@@ -1085,13 +1349,46 @@ class OllamaSignalBot:
             logger.warning(f"Rate-limited sender: {sender}")
             return
 
-        # Cap the incoming message length before sending it to Ollama
-        if len(message_text) > MAX_INPUT_LENGTH:
-            message_text = message_text[:MAX_INPUT_LENGTH]
-
         await self.send_typing(sender)
 
+        reply_language = "en"  # TTS voice selection; refined from STT below
+
         try:
+            # Transcribe a voice note to text before normal processing.
+            if is_voice:
+                att_id = attachment.get("id") or attachment.get("filename")
+                audio = await self.download_attachment(att_id) if att_id else None
+                if audio is None:
+                    await self.send_message(sender, "⚠️ Sorry, I couldn't download that voice note.")
+                    return
+                result = await self.transcribe_audio(audio)
+                if result is None:
+                    await self.send_message(
+                        sender, "🎤 Sorry, I couldn't understand that voice note. Please try again."
+                    )
+                    return
+                # Enforce the max-duration cap.
+                if result["duration"] > MAX_AUDIO_SECONDS:
+                    await self.send_message(
+                        sender,
+                        f"🎤 That voice note is too long ({int(result['duration'])}s; "
+                        f"max {MAX_AUDIO_SECONDS}s). Please keep it shorter.",
+                    )
+                    return
+                if not result["text"]:
+                    await self.send_message(
+                        sender, "🎤 Sorry, I couldn't understand that voice note. Please try again."
+                    )
+                    return
+                message_text = result["text"]
+                reply_language = result["language"] or "en"
+
+            # Cap the incoming message length before sending it to Ollama
+            if len(message_text) > MAX_INPUT_LENGTH:
+                message_text = message_text[:MAX_INPUT_LENGTH]
+
+            reply_voice = self._should_reply_voice(sender, is_voice)
+
             # Check for slash command first
             command_response = await self.handle_command(sender, message_text.strip())
             if command_response is not None:
@@ -1099,8 +1396,18 @@ class OllamaSignalBot:
                 return
 
             # Regular message — query Ollama with conversation history
-            response = await self.query_ollama(sender, message_text)
-            await self.send_message(sender, response)
+            response = await self.query_ollama(sender, message_text, voice=is_voice)
+
+            if reply_voice:
+                # Keep spoken replies concise; caption carries the full answer text.
+                spoken = truncate_spoken(response)
+                caption = response
+                sent = await self.send_voice_streamed(sender, spoken, caption, language=reply_language)
+                if not sent:
+                    # Fall back to text if TTS failed entirely.
+                    await self.send_message(sender, response)
+            else:
+                await self.send_message(sender, response)
 
         except Exception as e:
             logger.error(f"Error handling message: {e}")
@@ -1117,6 +1424,9 @@ class OllamaSignalBot:
             "ollama": {"ok": False, "models": None, "version": None},
             "account": {"linked": False, "phone_number": None},
         }
+        if self._voice_enabled():
+            status["stt"] = {"ok": False}
+            status["tts"] = {"ok": False}
 
         # signal-api
         try:
@@ -1143,6 +1453,17 @@ class OllamaSignalBot:
                 status["ollama"]["version"] = r.json().get("version")
         except Exception:
             pass
+
+        # Voice services (only when configured).
+        if self._voice_enabled():
+            for name, base in (("stt", self.stt_url), ("tts", self.tts_url)):
+                try:
+                    r = await self.client.get(f"{base}/health", timeout=5.0)
+                    if r.status_code == 200:
+                        status[name]["ok"] = True
+                        status[name].update(r.json())
+                except Exception:
+                    pass
 
         # Linked Signal account
         try:
@@ -1308,6 +1629,8 @@ async def main():
     system_prompt = os.getenv("SYSTEM_PROMPT", "You are a helpful assistant.")
     allowed_senders = os.getenv("ALLOWED_SENDERS", "*")
     allowed_admins = os.getenv("ALLOWED_ADMINS", "*")
+    stt_url = os.getenv("STT_URL", "")
+    tts_url = os.getenv("TTS_URL", "")
     try:
         temperature = float(os.getenv("OLLAMA_TEMPERATURE", "") or DEFAULT_TEMPERATURE)
     except ValueError:
@@ -1325,6 +1648,8 @@ async def main():
         allowed_senders=allowed_senders,
         allowed_admins=allowed_admins,
         temperature=temperature,
+        stt_url=stt_url,
+        tts_url=tts_url,
     )
 
     # Apply any persisted runtime configuration (overrides env defaults).

@@ -85,6 +85,8 @@ HTML = """<!DOCTYPE html>
   <div class="status-row"><span class="dot" id="dot-signal"></span> Signal API <span class="muted" id="status-signal">checking…</span></div>
   <div class="status-row"><span class="dot" id="dot-ollama"></span> Ollama <span class="muted" id="status-ollama">checking…</span></div>
   <div class="status-row"><span class="dot" id="dot-account"></span> Signal account <span class="muted" id="status-account">checking…</span></div>
+  <div class="status-row" id="row-stt" style="display:none"><span class="dot" id="dot-stt"></span> STT (Whisper) <span class="muted" id="status-stt">—</span></div>
+  <div class="status-row" id="row-tts" style="display:none"><span class="dot" id="dot-tts"></span> TTS (Piper) <span class="muted" id="status-tts">—</span></div>
   <div class="status-row"><span class="dot ok" style="background:#555"></span> Model <span class="muted" id="status-model">—</span></div>
   <div class="status-row"><span class="dot ok" style="background:#555"></span> Last message <span class="muted" id="status-last">—</span></div>
 </div>
@@ -167,6 +169,15 @@ HTML = """<!DOCTYPE html>
   <input id="allowed_admins" type="text">
   <div class="hint"><code>*</code> = every allowed sender, or comma-separated numbers.</div>
 
+  <h2>Voice notes</h2>
+  <label for="stt_url">STT URL (speech-to-text)</label>
+  <input id="stt_url" type="text" placeholder="http://stt:8090">
+  <div class="hint">Whisper service for transcribing voice notes. Empty = voice disabled.</div>
+
+  <label for="tts_url">TTS URL (text-to-speech)</label>
+  <input id="tts_url" type="text" placeholder="http://tts:8091">
+  <div class="hint">Piper service for spoken replies. Empty = voice disabled. Requires the <code>voice</code> Compose profile.</div>
+
   <button type="submit">Save changes</button>
   <button type="button" class="secondary" onclick="resetConfig()">Reset to default settings</button>
 </form>
@@ -228,6 +239,8 @@ function fillForm(cfg) {
   document.getElementById('max_history').value = cfg.max_history ?? 50;
   document.getElementById('allowed_senders').value = cfg.allowed_senders || '*';
   document.getElementById('allowed_admins').value = cfg.allowed_admins || '*';
+  document.getElementById('stt_url').value = cfg.stt_url || '';
+  document.getElementById('tts_url').value = cfg.tts_url || '';
 }
 
 function formatDateTime(iso) {
@@ -252,6 +265,20 @@ function renderStatus(s) {
   setDot('dot-account', linked ? 'ok' : 'wait');
   document.getElementById('status-account').textContent =
     linked ? d.account.phone_number : 'not linked';
+
+  // Voice services — shown only when configured.
+  const showStt = !!d.stt;
+  const showTts = !!d.tts;
+  document.getElementById('row-stt').style.display = showStt ? 'flex' : 'none';
+  document.getElementById('row-tts').style.display = showTts ? 'flex' : 'none';
+  if (showStt) {
+    setDot('dot-stt', d.stt.ok ? 'ok' : 'bad');
+    document.getElementById('status-stt').textContent = d.stt.ok ? (d.stt.model || 'ready') : 'offline';
+  }
+  if (showTts) {
+    setDot('dot-tts', d.tts.ok ? 'ok' : 'bad');
+    document.getElementById('status-tts').textContent = d.tts.ok ? (d.tts.voice || 'ready') : 'offline';
+  }
 
   document.getElementById('status-model').textContent = s.model || 'none';
   document.getElementById('status-last').textContent =
@@ -337,6 +364,8 @@ async function saveConfig(e) {
     max_history: parseInt(document.getElementById('max_history').value, 10),
     allowed_senders: document.getElementById('allowed_senders').value.trim() || '*',
     allowed_admins: document.getElementById('allowed_admins').value.trim() || '*',
+    stt_url: document.getElementById('stt_url').value.trim(),
+    tts_url: document.getElementById('tts_url').value.trim(),
   };
   try {
     const r = await fetch('/api/config', {method: 'PUT', headers: headers(), body: JSON.stringify(payload)});

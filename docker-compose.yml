@@ -23,6 +23,46 @@ services:
     #           count: all
     #           capabilities: [gpu]
 
+  # Voice services — started only with --profile voice
+  stt:
+    build: ./stt
+    container_name: ollama-signal-stt
+    profiles: ["voice"]
+    environment:
+      - WHISPER_MODEL=${WHISPER_MODEL:-small}
+    # Bound to localhost only; the bot reaches it over the internal network.
+    ports:
+      - "127.0.0.1:8090:8090"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:8090/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 120s   # Whisper model load can be slow on first start
+    # Uncomment for NVIDIA GPU acceleration (much faster transcription):
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+
+  tts:
+    build: ./tts
+    container_name: ollama-signal-tts
+    profiles: ["voice"]
+    ports:
+      - "127.0.0.1:8091:8091"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:8091/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
   signal-api:
     image: bbernhard/signal-cli-rest-api:0.101
     container_name: signal-api
@@ -40,6 +80,10 @@ services:
     container_name: ollama-signal-bot
     environment:
       - SIGNAL_API_URL=http://signal-api:8080
+      # Voice services (active only when the 'voice' profile is running).
+      # Set these in .env to override; empty disables voice.
+      - STT_URL=${STT_URL:-http://stt:8090}
+      - TTS_URL=${TTS_URL:-http://tts:8091}
     env_file:
       - .env
     ports:

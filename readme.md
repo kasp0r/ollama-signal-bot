@@ -36,6 +36,7 @@ A self-hosted Signal bot that forwards your messages to a local [Ollama](https:/
 ## Features
 
 - 💬 **Conversational AI** — chat with any Ollama model from Signal
+- 🎤 **Voice notes** — send a voice note, get a spoken reply (local Whisper + Piper)
 - 🧠 **Conversation memory** — per-user history with configurable depth
 - 🔄 **Model switching** — change models on the fly via slash commands
 - 📊 **Telemetry mode** — token counts, speed, and timing per response
@@ -212,6 +213,8 @@ Send any of these to the bot's number (one-to-one chats only — group messages 
 | `/recent` / `/recent <n>` | Show recent conversation messages |
 | `/maxhistory` / `/maxhistory <n>` | Show / set memory limit (pairs) |
 | `/verbose` | Toggle response telemetry |
+| `/voice` | Show voice mode |
+| `/voice <echo\|off\|always>` | Set voice mode (default: echo) |
 | `/config` | Show current settings |
 
 > **Admin-only:** `/model <name>`, `/maxhistory <n>`, and `/config` require the sender to be in `ALLOWED_ADMINS`.
@@ -237,6 +240,73 @@ Signal app  ⇄  signal-cli-rest-api  ⇄  bot  ⇄  Ollama
 1. A message arrives via Signal's end-to-end encryption and is **decrypted locally** by signal-cli-rest-api using your linked device's keys.
 2. The bot polls the REST API (`http://localhost:18080`) for new messages.
 3. It sends the message (plus conversation history) to Ollama and returns the reply.
+
+## Voice notes
+
+The bot can **transcribe incoming voice notes** and **reply with spoken audio**,
+entirely on your own machine — no cloud APIs. It uses two local services:
+
+- **STT** — [faster-whisper](https://github.com/SYSTRAN/faster-whisper) (transcription)
+- **TTS** — [Piper](https://github.com/rhasspy/piper) (speech synthesis)
+
+Both are bundled in Docker Compose under the `voice` profile. Start them with:
+
+```bash
+docker compose --profile voice up -d
+```
+
+The default `STT_URL` / `TTS_URL` point at these bundled services. To disable
+voice, leave them empty.
+
+### How it works
+
+```
+Signal voice note → STT (Whisper) → transcript → Ollama → reply text
+                  → TTS (Piper) → audio attachment → Signal
+```
+
+By default the bot **echoes the modality**: a voice note gets a voice-note
+reply, a text message gets a text reply. Each user can change this with the
+`/voice` command:
+
+| Mode | Behavior |
+|---|---|
+| `/voice echo` | *(default)* voice note → voice note, text → text |
+| `/voice off` | always reply with text |
+| `/voice always` | always reply with a voice note, even to text |
+
+Voice turns are stored as their **transcript** in conversation history, so
+follow-up text messages can reference what was said.
+
+### Keeping voice replies natural
+
+- On voice turns the model is nudged to reply **briefly (1–3 sentences)**, and
+  spoken output is capped (`MAX_SPOKEN_CHARS`, default 800) so a long answer
+  never becomes a minutes-long voice note.
+- Replies are **synthesized sentence-by-sentence** and sent as they become
+  ready, so the first audio arrives quickly. The full text answer is included
+  as the message caption, so you can read it without replaying audio.
+- The `stt` and `tts` services expose `/health` endpoints, have Compose
+  healthchecks, and appear in the web UI's dependency status.
+- Spoken replies are **cached** (keyed by text + language), so repeated phrases
+  aren't re-synthesized.
+- The TTS voice follows Whisper's **detected language** (English by default;
+  extend `VOICE_BY_LANGUAGE` in `tts/server.py` and add voice models to support
+  more languages).
+- Voice notes longer than **120 seconds** (`MAX_AUDIO_SECONDS`) are rejected.
+- You can change the STT/TTS service URLs in the web UI **Settings** tab.
+
+### Performance & configuration
+
+- Transcription runs on **CPU by default** (~2–5s for a short note with the
+  `small` model). For faster results, uncomment the NVIDIA `deploy` block for
+  the `stt` service in `docker-compose.yml`.
+- `WHISPER_MODEL` selects the model size (`tiny`/`base`/`small`/`medium`/`large-v3`);
+  `small` is the default balance of speed and accuracy.
+- The default Piper voice is `en_US-lessac-medium`; swap it in `tts/Dockerfile`.
+
+> **Note:** This is *asynchronous* voice-note interaction, not a live phone call.
+> Signal calls use a separate real-time protocol that this stack does not support.
 
 ## Privacy
 
