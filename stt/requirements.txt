@@ -1,4 +1,4 @@
 faster-whisper==1.1.1
-aiohttp==3.11.18
+aiohttp==3.14.5
 # faster-whisper 1.1.1 imports `requests` in utils.py but doesn't declare it.
-requests>=2.31.0
+requests==2.34.2

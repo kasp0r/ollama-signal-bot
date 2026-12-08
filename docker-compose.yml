@@ -25,14 +25,32 @@ services:
 
   # Voice services — started only with --profile voice
   stt:
-    build: ./stt
+    build:
+      context: .
+      dockerfile: stt/Dockerfile
     container_name: ollama-signal-stt
     profiles: ["voice"]
     environment:
       - WHISPER_MODEL=${WHISPER_MODEL:-small}
+      - MAX_AUDIO_BYTES=${MAX_AUDIO_BYTES:-26214400}
+      - MAX_AUDIO_SECONDS=${MAX_AUDIO_SECONDS:-120}
+      - MAX_AUDIO_SECONDS_LIMIT=${MAX_AUDIO_SECONDS_LIMIT:-300}
+      - MAX_WAV_BYTES=${MAX_WAV_BYTES:-268435456}
+      - MAX_CONCURRENT_TRANSCRIPTIONS=${MAX_CONCURRENT_TRANSCRIPTIONS:-2}
+      - TRANSCRIPTION_QUEUE_TIMEOUT_SECONDS=${TRANSCRIPTION_QUEUE_TIMEOUT_SECONDS:-30}
+      - LOG_FORMAT=${LOG_FORMAT:-text}
     # Bound to localhost only; the bot reaches it over the internal network.
     ports:
       - "127.0.0.1:8090:8090"
+    volumes:
+      - stt-models:/app/.cache
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:8090/health')"]
@@ -50,12 +68,30 @@ services:
     #           capabilities: [gpu]
 
   tts:
-    build: ./tts
+    build:
+      context: .
+      dockerfile: tts/Dockerfile
     container_name: ollama-signal-tts
     profiles: ["voice"]
     ports:
       - "127.0.0.1:8091:8091"
     restart: unless-stopped
+    environment:
+      - PIPER_TIMEOUT_SECONDS=${PIPER_TIMEOUT_SECONDS:-120}
+      - MAX_TTS_AUDIO_BYTES=${MAX_TTS_AUDIO_BYTES:-52428800}
+      - MAX_CONCURRENT_SYNTHESIS=${MAX_CONCURRENT_SYNTHESIS:-2}
+      - SYNTHESIS_QUEUE_TIMEOUT_SECONDS=${SYNTHESIS_QUEUE_TIMEOUT_SECONDS:-30}
+      - LOG_FORMAT=${LOG_FORMAT:-text}
+    # Bound Piper's per-process and aggregate resource use.
+    mem_limit: 1g
+    pids_limit: 64
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:8091/health')"]
       interval: 30s
@@ -80,17 +116,42 @@ services:
     container_name: ollama-signal-bot
     environment:
       - SIGNAL_API_URL=http://signal-api:8080
-      # Voice services (active only when the 'voice' profile is running).
-      # Set these in .env to override; empty disables voice.
-      - STT_URL=${STT_URL:-http://stt:8090}
-      - TTS_URL=${TTS_URL:-http://tts:8091}
-    env_file:
-      - .env
+      - SIGNAL_PHONE_NUMBER=${SIGNAL_PHONE_NUMBER:-}
+      - OLLAMA_URL=${OLLAMA_URL:-http://ollama:11434}
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-}
+      - OLLAMA_TEMPERATURE=${OLLAMA_TEMPERATURE:-0.7}
+      - SYSTEM_PROMPT=${SYSTEM_PROMPT-You are a helpful assistant.}
+      - ALLOWED_SENDERS=${ALLOWED_SENDERS:-*}
+      - ALLOWED_ADMINS=${ALLOWED_ADMINS:-*}
+      - WEBUI_TOKEN=${WEBUI_TOKEN:-}
+      - LOG_FORMAT=${LOG_FORMAT:-text}
+      - MESSAGE_WORKERS=${MESSAGE_WORKERS:-4}
+      - MESSAGE_QUEUE_SIZE=${MESSAGE_QUEUE_SIZE:-100}
+      - MAX_AUDIO_BYTES=${MAX_AUDIO_BYTES:-26214400}
+      - MAX_AUDIO_SECONDS=${MAX_AUDIO_SECONDS:-120}
+      - MAX_AUDIO_SECONDS_LIMIT=${MAX_AUDIO_SECONDS_LIMIT:-300}
+      - MAX_TTS_CACHE_BYTES=${MAX_TTS_CACHE_BYTES:-268435456}
+      - MAX_STT_RESPONSE_BYTES=${MAX_STT_RESPONSE_BYTES:-65536}
+      - MAX_TTS_WAV_BYTES=${MAX_TTS_WAV_BYTES:-78643200}
+      - MAX_TTS_RESPONSE_BYTES=${MAX_TTS_RESPONSE_BYTES:-105906176}
+      - MAX_DEPENDENCY_RESPONSE_BYTES=${MAX_DEPENDENCY_RESPONSE_BYTES:-8388608}
+      # Voice is opt-in: set both URLs when running with --profile voice.
+      - STT_URL=${STT_URL-}
+      - TTS_URL=${TTS_URL-}
+    # Note: no env_file is required. Compose automatically reads .env for the
+    # ${...} substitutions above when the file exists.
     ports:
       # Web UI — bound to localhost only. Open http://127.0.0.1:8000
       - "127.0.0.1:${WEBUI_PORT:-8000}:8000"
     volumes:
       - bot-data:/app/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     # Lets http://host.docker.internal:11434 reach a host-installed Ollama
     # on Linux too (not just Docker Desktop).
     extra_hosts:
@@ -109,3 +170,4 @@ volumes:
   signal-cli-data:
   ollama-data:
   bot-data:
+  stt-models:

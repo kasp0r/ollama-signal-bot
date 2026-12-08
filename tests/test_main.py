@@ -5,6 +5,8 @@ Pure logic is tested directly; network calls are mocked via httpx.MockTransport.
 
 import asyncio
 import json
+import os
+import tempfile
 
 import httpx
 import pytest
@@ -77,7 +79,11 @@ def test_snake_case_not_italicized():
 
 # ── sender allowlist ──────────────────────────────────────────────
 
-def _make_bot(allowed_senders="*", allowed_admins="*", temperature=main.DEFAULT_TEMPERATURE, config_file="/tmp/osb-test-config.json", history_db_file=":memory:", stt_url="", tts_url=""):
+def _make_bot(allowed_senders="*", allowed_admins="*", temperature=main.DEFAULT_TEMPERATURE, config_file=None, history_db_file=":memory:", stt_url="", tts_url=""):
+    if config_file is None:
+        config_file = os.path.join(
+            tempfile.mkdtemp(prefix="osb-test-"), "config.json"
+        )
     return main.OllamaSignalBot(
         phone_number="+15551234567",
         signal_api_url="http://signal-api:8080",
@@ -95,6 +101,20 @@ def _make_bot(allowed_senders="*", allowed_admins="*", temperature=main.DEFAULT_
 def _voice_bot():
     """A bot with STT/TTS configured so voice is enabled."""
     return _make_bot(stt_url="http://stt:8090", tts_url="http://tts:8091")
+
+
+def _wav_bytes(pcm: bytes = b"\x01\x00\x02\x00") -> bytes:
+    """Build a valid 16-bit mono WAV for mocked TTS responses."""
+    import io
+    import wave
+
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(22050)
+        wav.writeframes(pcm)
+    return buffer.getvalue()
 
 
 def test_allowlist_open():
@@ -244,12 +264,40 @@ def test_receive_messages_account_not_registered():
     assert asyncio.run(bot.receive_messages()) == []
 
 
+def test_send_typing_stop_uses_delete_with_body():
+    requests = []
+
+    def handler(request):
+        requests.append((request.method, request.url.path, json.loads(request.content)))
+        return httpx.Response(200, json={})
+
+    bot = _mock_bot(handler)
+    asyncio.run(bot.send_typing("+123", stop=True))
+    assert requests == [
+        ("DELETE", "/v1/typing-indicator/+15551234567", {"recipient": "+123"})
+    ]
+
+
 def test_receive_messages_timeout():
     def handler(request):
         raise httpx.TimeoutException("timed out")
 
     bot = _mock_bot(handler)
     assert asyncio.run(bot.receive_messages()) == []
+
+
+def test_send_voice_caps_caption_to_signal_limit():
+    captured = {}
+
+    def handler(request):
+        captured.update(json.loads(request.content))
+        return httpx.Response(200, json={})
+
+    bot = _mock_bot(handler)
+    sent = asyncio.run(bot.send_voice("+123", "x" * 5000, b"audio"))
+    assert sent is True
+    assert len(captured["message"]) <= main.MAX_SIGNAL_MESSAGE_LENGTH
+    assert captured["message"].endswith("…")
 
 
 # ── slash-command argument validation ─────────────────────────────
@@ -582,6 +630,21 @@ def test_reset_runtime_config(tmp_path):
     assert not cfg.exists()  # persisted config removed
 
 
+def test_reset_runtime_config_and_detect_model(tmp_path):
+    bot = _make_bot(config_file=str(tmp_path / "config.json"))
+    bot.ollama_model = ""
+    bot._initial_config["ollama_model"] = ""
+
+    async def fake_get(path):
+        if path == "/api/tags":
+            return {"models": [{"name": "detected:latest"}]}
+        return None
+
+    bot.ollama_get = fake_get
+    asyncio.run(bot.reset_runtime_config_and_detect_model())
+    assert bot.ollama_model == "detected:latest"
+
+
 # ── web UI token ──────────────────────────────────────────────────
 
 def test_resolve_webui_token_from_env(monkeypatch):
@@ -596,14 +659,17 @@ def test_resolve_webui_token_generates_and_persists(monkeypatch, tmp_path):
     token = main._resolve_webui_token()
     assert token and len(token) >= 32
     assert token_file.read_text().strip() == token
+    assert token_file.stat().st_mode & 0o777 == 0o600
 
 
 def test_resolve_webui_token_loads_existing(monkeypatch, tmp_path):
     monkeypatch.delenv("WEBUI_TOKEN", raising=False)
     token_file = tmp_path / "webui-token"
     token_file.write_text("persistedtoken123")
+    token_file.chmod(0o644)
     monkeypatch.setattr(main, "WEBUI_TOKEN_FILE", str(token_file))
     assert main._resolve_webui_token() == "persistedtoken123"
+    assert token_file.stat().st_mode & 0o777 == 0o600
 
 
 # ── SQLite history & stats ────────────────────────────────────────
@@ -712,15 +778,14 @@ def test_config_persistence(tmp_path):
     assert bot2.max_history == 42
 
 
-def test_load_runtime_config_skips_blank_values(tmp_path):
+def test_load_runtime_config_honors_blank_values(tmp_path):
     cfg = tmp_path / "config.json"
     cfg.write_text(json.dumps({"ollama_model": "", "system_prompt": "", "temperature": 0.3}))
     bot = _make_bot(config_file=str(cfg))
     bot.load_runtime_config()
-    # blank strings must not wipe the env/default values
-    assert bot.ollama_model == "gemma4:latest"
-    assert bot.system_prompt == "You are a helpful assistant."
-    # non-blank values still apply
+    # Empty values deliberately select model auto-detection and an empty prompt.
+    assert bot.ollama_model == ""
+    assert bot.system_prompt == ""
     assert bot.temperature == 0.3
 
 
@@ -782,6 +847,31 @@ def test_webui_put_config():
     asyncio.run(run())
 
 
+def test_webui_reset_config_redetects_model():
+    bot = _make_bot()
+    bot.ollama_model = ""
+    bot._initial_config["ollama_model"] = ""
+
+    def handler(request):
+        if request.url.path == "/api/tags":
+            return httpx.Response(200, json={"models": [{"name": "detected:latest"}]})
+        return httpx.Response(404)
+
+    bot.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    async def run():
+        client = TestClient(TestServer(webui.create_app(bot)))
+        await client.start_server()
+        try:
+            resp = await client.post("/api/config/reset")
+            assert resp.status == 200
+            assert (await resp.json())["ollama_model"] == "detected:latest"
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
 def test_webui_auth():
     bot = _make_bot()
 
@@ -791,6 +881,17 @@ def test_webui_auth():
         await client.start_server()
         try:
             assert (await client.get("/api/config")).status == 401
+            assert (await client.get("/api/config?token=secret")).status == 401
+            non_ascii = await client.get(
+                "/api/config", headers={"Authorization": "Bearer café"}
+            )
+            assert non_ascii.status == 401
+            # The HTML page must be public so first-time users can enter a token.
+            index = await client.get("/")
+            assert index.status == 200
+            assert "Access token" in await index.text()
+            assert index.headers["X-Frame-Options"] == "DENY"
+            assert "default-src 'self'" in index.headers["Content-Security-Policy"]
             ok = await client.get("/api/config", headers={"Authorization": "Bearer secret"})
             assert ok.status == 200
         finally:
@@ -890,6 +991,20 @@ def test_find_audio_attachment_ignores_images():
     assert bot._find_audio_attachment(dm) is None
 
 
+def test_find_audio_attachment_content_type_with_parameters():
+    """Signal often sends 'audio/ogg; codecs=opus' — parameters must be stripped."""
+    bot = _voice_bot()
+    dm = {"attachments": [{"contentType": "audio/ogg; codecs=opus", "id": "abc"}]}
+    att = bot._find_audio_attachment(dm)
+    assert att is not None and att["id"] == "abc"
+
+
+def test_find_audio_attachment_ignores_video_with_parameters():
+    bot = _voice_bot()
+    dm = {"attachments": [{"contentType": "video/mp4; codecs=avc1", "id": "v"}]}
+    assert bot._find_audio_attachment(dm) is None
+
+
 def test_should_reply_voice_echo():
     bot = _voice_bot()
     # echo: voice in -> voice out; text in -> text out
@@ -945,12 +1060,13 @@ def test_cmd_voice_invalid():
 
 def test_transcribe_audio_mock():
     bot = _voice_bot()
-    import base64 as b64
 
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/transcribe"
         payload = json.loads(request.content)
         assert "audio" in payload
+        # The bot asks STT to pre-reject over-long notes (saves Whisper CPU).
+        assert payload["max_duration"] == bot.max_audio_seconds
         return httpx.Response(200, json={"text": "hello world", "language": "en", "duration": 1.0})
 
     bot.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
@@ -959,10 +1075,11 @@ def test_transcribe_audio_mock():
     assert result["language"] == "en"
 
 
-def test_synthesize_audio_mock():
+def test_synthesize_audio_mock(tmp_path):
     bot = _voice_bot()
+    bot.history_db_file = str(tmp_path / "history.db")
     import base64 as b64
-    wav = b"RIFFdata"
+    wav = _wav_bytes(b"data")
 
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/synthesize"
@@ -981,7 +1098,6 @@ def test_transcribe_audio_disabled():
 def test_handle_voice_message_end_to_end():
     """A voice note is transcribed, answered by Ollama, and spoken back."""
     bot = _voice_bot()
-    import base64 as b64
 
     calls = {"send_voice": 0, "send_message": 0}
 
@@ -1000,6 +1116,7 @@ def test_handle_voice_message_end_to_end():
 
     async def fake_send_voice(recipient, text, audio):
         calls["send_voice"] += 1
+        return True
 
     async def fake_send_message(recipient, message):
         calls["send_message"] += 1
@@ -1056,6 +1173,90 @@ def test_handle_voice_unintelligible():
     assert any("couldn't understand" in m for m in sent)
 
 
+def test_handle_voice_too_long_rejected():
+    """Over-long voice notes are rejected without querying Ollama or sending voice."""
+    bot = _voice_bot()
+
+    async def fake_download(att_id):
+        return b"audio"
+
+    async def fake_transcribe(audio):
+        return {"text": "hello", "language": "en", "duration": main.MAX_AUDIO_SECONDS + 60}
+
+    async def fake_query(sender, prompt, voice=False):
+        raise AssertionError("query_ollama must not run for over-long notes")
+
+    async def fake_send_voice(recipient, text, audio):
+        raise AssertionError("send_voice must not run for over-long notes")
+
+    sent = []
+
+    async def fake_send_message(recipient, message):
+        sent.append(message)
+
+    async def fake_typing(recipient, stop=False):
+        return
+
+    bot.download_attachment = fake_download
+    bot.transcribe_audio = fake_transcribe
+    bot.query_ollama = fake_query
+    bot.send_voice = fake_send_voice
+    bot.send_message = fake_send_message
+    bot.send_typing = fake_typing
+
+    envelope = {
+        "source": "+1999",
+        "dataMessage": {"attachments": [{"contentType": "audio/ogg; codecs=opus", "id": "a1"}]},
+    }
+    asyncio.run(bot.handle_message(envelope))
+    assert any("too long" in m for m in sent)
+
+
+def test_voice_send_failure_falls_back_to_text():
+    bot = _voice_bot()
+    bot.voice_users["+1999"] = "always"
+    sent = []
+
+    async def fake_query(sender, prompt, voice=False):
+        assert voice is True
+        return "The answer"
+
+    async def fake_synthesize(text, language="en"):
+        return b"RIFFaudio"
+
+    async def fake_send_message(recipient, message):
+        sent.append(message)
+
+    async def fake_typing(recipient, stop=False):
+        return
+
+    bot.query_ollama = fake_query
+    bot.synthesize_audio = fake_synthesize
+    bot.send_message = fake_send_message
+    bot.send_typing = fake_typing
+    bot.client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(500))
+    )
+
+    envelope = {"source": "+1999", "dataMessage": {"message": "question"}}
+    asyncio.run(bot.handle_message(envelope))
+    assert sent == ["The answer"]
+
+
+def test_send_voice_streamed_propagates_delivery_failure():
+    bot = _voice_bot()
+
+    async def fake_synth(text, language="en"):
+        return b"WAV"
+
+    async def failed_send(recipient, text, audio):
+        return False
+
+    bot.synthesize_audio = fake_synth
+    bot.send_voice = failed_send
+    assert asyncio.run(bot.send_voice_streamed("+1", "Hello.", "caption")) is False
+
+
 # ── voice improvements: spoken cap, caption, sentence streaming ─────
 
 def test_split_sentences_basic():
@@ -1100,6 +1301,7 @@ def test_send_voice_streamed_first_chunk_caption():
 
     async def fake_send_voice(recipient, text, audio):
         sent.append(text)
+        return True
 
     bot.synthesize_audio = fake_synth
     bot.send_voice = fake_send_voice
@@ -1182,12 +1384,34 @@ def test_apply_runtime_config_empty_voice_url_disables():
     assert bot._voice_enabled() is False
 
 
+def test_corrupt_tts_cache_is_replaced_from_service(tmp_path):
+    import base64 as b64
+
+    bot = _voice_bot()
+    bot.history_db_file = str(tmp_path / "history.db")
+    wav = _wav_bytes(b"valid")
+    calls = {"n": 0}
+
+    def handler(request):
+        calls["n"] += 1
+        return httpx.Response(200, json={"audio": b64.b64encode(wav).decode()})
+
+    bot.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    assert asyncio.run(bot.synthesize_audio("hello")) == wav
+    cache_file = next((tmp_path / "tts-cache").glob("*.wav"))
+    cache_file.write_bytes(b"corrupted")
+
+    assert asyncio.run(bot.synthesize_audio("hello")) == wav
+    assert calls["n"] == 2
+    assert cache_file.read_bytes() == wav
+
+
 def test_tts_cache_hit(tmp_path):
     """A second identical synthesis is served from cache (no HTTP call)."""
     bot = _voice_bot()
     bot.history_db_file = str(tmp_path / "history.db")
     import base64 as b64
-    wav = b"RIFFcached"
+    wav = _wav_bytes(b"cached")
     calls = {"n": 0}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -1211,7 +1435,7 @@ def test_tts_cache_keyed_by_language(tmp_path):
         calls["n"] += 1
         payload = json.loads(request.content)
         assert "language" in payload
-        return httpx.Response(200, json={"audio": b64.b64encode(b"WAV").decode(), "format": "wav"})
+        return httpx.Response(200, json={"audio": b64.b64encode(_wav_bytes(b"audio")).decode(), "format": "wav"})
 
     bot.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     asyncio.run(bot.synthesize_audio("hola", language="es"))
@@ -1251,3 +1475,172 @@ def test_handle_voice_too_long():
     }
     asyncio.run(bot.handle_message(envelope))
     assert any("too long" in m for m in sent)
+
+
+# ── regression tests for runtime and delivery failures ─────────────
+
+def test_empty_voice_urls_persist_across_restart(tmp_path):
+    cfg = tmp_path / "config.json"
+    bot = _voice_bot()
+    bot.config_file = str(cfg)
+    bot.apply_runtime_config({"stt_url": "", "tts_url": ""})
+
+    restarted = _voice_bot()
+    restarted.config_file = str(cfg)
+    restarted.load_runtime_config()
+    assert restarted.stt_url == ""
+    assert restarted.tts_url == ""
+    assert restarted._voice_enabled() is False
+
+
+def test_reset_runtime_config_restores_initial_voice_urls(tmp_path):
+    bot = _voice_bot()
+    bot.config_file = str(tmp_path / "config.json")
+    bot.apply_runtime_config({"stt_url": "", "tts_url": ""})
+    bot.reset_runtime_config()
+    assert bot.stt_url == "http://stt:8090"
+    assert bot.tts_url == "http://tts:8091"
+
+
+def test_reset_all_aborts_if_unlink_fails(tmp_path):
+    cfg = tmp_path / "config.json"
+    bot = _make_bot(config_file=str(cfg))
+    bot.client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(500))
+    )
+    bot.conversations["+123"] = [{"role": "user", "content": "keep me"}]
+    bot.apply_runtime_config({"temperature": 0.2})
+
+    assert asyncio.run(bot.reset_all()) is False
+    assert bot.phone_number == "+15551234567"
+    assert bot.conversations["+123"][0]["content"] == "keep me"
+    assert bot.temperature == 0.2
+    assert cfg.exists()
+
+
+def test_check_dependencies_with_only_stt_configured():
+    def handler(request):
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"ok": True, "model": "small"})
+        return httpx.Response(404)
+
+    bot = _make_bot(stt_url="http://stt:8090", tts_url="")
+    bot.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    status = asyncio.run(bot.check_dependencies())
+    assert status["stt"]["ok"] is True
+    assert "tts" not in status
+    assert bot._voice_enabled() is False
+
+
+def test_webui_rejects_non_object_mutation_payloads():
+    bot = _make_bot()
+
+    async def run():
+        client = TestClient(TestServer(webui.create_app(bot)))
+        await client.start_server()
+        try:
+            resp = await client.post("/api/conversations/reset", json=[])
+            assert resp.status == 400
+            resp = await client.post("/api/models/pull", json=[])
+            assert resp.status == 400
+            resp = await client.post("/api/models/pull", json={"name": 123})
+            assert resp.status == 400
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_slash_command_config_changes_persist(tmp_path):
+    cfg = tmp_path / "config.json"
+
+    def handler(request):
+        if request.url.path == "/api/tags":
+            return httpx.Response(200, json={"models": [{"name": "custom"}]})
+        return httpx.Response(404)
+
+    bot = _make_bot(config_file=str(cfg))
+    bot.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    asyncio.run(bot.handle_command("+123", "/model custom"))
+    asyncio.run(bot.handle_command("+123", "/maxhistory 25"))
+
+    restarted = _make_bot(config_file=str(cfg))
+    restarted.load_runtime_config()
+    assert restarted.ollama_model == "custom"
+    assert restarted.max_history == 25
+
+
+def test_invalid_persisted_values_are_not_applied(tmp_path):
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"temperature": 5, "max_history": 0}))
+    bot = _make_bot(config_file=str(cfg))
+    bot.load_runtime_config()
+    assert bot.temperature == main.DEFAULT_TEMPERATURE
+    assert bot.max_history == main.MAX_HISTORY
+
+
+def test_download_attachment_returns_audio():
+    bot = _voice_bot()
+    bot.client = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, content=b"audio")
+        )
+    )
+    assert asyncio.run(bot.download_attachment("small")) == b"audio"
+
+
+def test_download_attachment_enforces_byte_limit():
+    bot = _voice_bot()
+    bot.max_audio_bytes = 4
+    bot.client = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, content=b"12345")
+        )
+    )
+    assert asyncio.run(bot.download_attachment("large")) is None
+
+
+def test_tts_cache_is_bounded_and_leaves_no_temp_files(tmp_path):
+    import base64 as b64
+
+    bot = _voice_bot()
+    bot.history_db_file = str(tmp_path / "history.db")
+    bot.tts_cache_max_bytes = 60
+    calls = {"count": 0}
+
+    def handler(request):
+        calls["count"] += 1
+        return httpx.Response(200, json={
+            "audio": b64.b64encode(_wav_bytes(b"xy")).decode()
+        })
+
+    bot.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    asyncio.run(bot.synthesize_audio("one"))
+    asyncio.run(bot.synthesize_audio("two"))
+    cache_files = list((tmp_path / "tts-cache").glob("*.wav"))
+    assert sum(path.stat().st_size for path in cache_files) <= 60
+    assert len(cache_files) == 1
+    assert list((tmp_path / "tts-cache").glob(".tts-*")) == []
+
+    # The newest entry remains cached and does not require another HTTP call.
+    assert asyncio.run(bot.synthesize_audio("two")) == _wav_bytes(b"xy")
+    assert calls["count"] == 2
+
+
+def test_webui_rejects_invalid_config_types_without_applying_them():
+    bot = _make_bot()
+
+    async def run():
+        client = TestClient(TestServer(webui.create_app(bot)))
+        await client.start_server()
+        try:
+            resp = await client.put(
+                "/api/config", json={"allowed_senders": None}
+            )
+            assert resp.status == 400
+            assert bot.allowed_senders is None
+            assert bot.is_sender_allowed("+15551234567") is True
+        finally:
+            await client.close()
+
+    asyncio.run(run())

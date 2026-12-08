@@ -10,6 +10,7 @@ Serves a single-page admin interface plus a JSON API:
 Runs in the bot's asyncio loop.
 """
 
+import hmac
 import json
 import urllib.parse
 
@@ -97,9 +98,10 @@ HTML = """<!DOCTYPE html>
 
 <h2>Stats</h2>
 <div id="stats">
-  <div class="status-row"><span class="muted">Total messages:</span> <span id="stat-messages">—</span></div>
+  <div class="status-row"><span class="muted">Messages (retained):</span> <span id="stat-messages">—</span></div>
+  <div class="status-row"><span class="muted">Messages (all time):</span> <span id="stat-all-time">—</span></div>
   <div class="status-row"><span class="muted">Active users:</span> <span id="stat-users">—</span></div>
-  <div class="status-row"><span class="muted">Tokens in / out:</span> <span id="stat-tokens">—</span></div>
+  <div class="status-row"><span class="muted">Tokens in / out (all time):</span> <span id="stat-tokens">—</span></div>
 </div>
 
 <div id="link-section" style="display:none">
@@ -114,6 +116,11 @@ HTML = """<!DOCTYPE html>
 <div id="tab-conversations" class="tab-content" style="display:none">
 <h2>Conversations</h2>
 <div id="conversations" class="muted">loading…</div>
+<div class="status-row" style="gap: .75rem; align-items: center;">
+  <button type="button" class="secondary" id="prev-page" onclick="changePage(-1)">Previous</button>
+  <span class="muted" id="page-info">—</span>
+  <button type="button" class="secondary" id="next-page" onclick="changePage(1)">Next</button>
+</div>
 </div>
 
 <div id="tab-settings" class="tab-content" style="display:none">
@@ -192,6 +199,10 @@ HTML = """<!DOCTYPE html>
 <script>
 const TOKEN_KEY = 'osb_token';
 let token = localStorage.getItem(TOKEN_KEY) || '';
+let statusRefreshInFlight = false;
+let statsLimit = 50;
+let statsOffset = 0;
+let statsTotal = 0;
 
 function headers() {
   const h = {'Content-Type': 'application/json'};
@@ -253,12 +264,14 @@ function renderStatus(s) {
 
   setDot('dot-signal', d.signal_api && d.signal_api.ok ? 'ok' : 'bad');
   document.getElementById('status-signal').textContent =
-    d.signal_api && d.signal_api.ok ? ('v' + d.signal_api.version) : 'offline';
+    d.signal_api && d.signal_api.ok
+      ? (d.signal_api.version ? ('v' + d.signal_api.version) : 'online')
+      : 'offline';
 
   setDot('dot-ollama', d.ollama && d.ollama.ok ? 'ok' : 'bad');
   document.getElementById('status-ollama').textContent =
     d.ollama && d.ollama.ok
-      ? (d.ollama.version ? 'v' + d.ollama.version + ' \u00b7 ' : '') + d.ollama.models + ' models'
+      ? (d.ollama.version ? 'v' + d.ollama.version + ' \u00b7 ' : '') + (d.ollama.models ?? 0) + ' models'
       : 'offline';
 
   const linked = d.account && d.account.linked;
@@ -280,7 +293,8 @@ function renderStatus(s) {
     document.getElementById('status-tts').textContent = d.tts.ok ? (d.tts.voice || 'ready') : 'offline';
   }
 
-  document.getElementById('status-model').textContent = s.model || 'none';
+  document.getElementById('status-model').textContent =
+    (s.model || 'none') + (s.model_error ? ' — ' + s.model_error : '');
   document.getElementById('status-last').textContent =
     s.last_message_at ? (formatDateTime(s.last_message_at) + ' from ' + (s.last_message_sender || '?')) : 'none yet';
 
@@ -300,6 +314,8 @@ function renderStatus(s) {
 }
 
 async function refreshStatus() {
+  if (statusRefreshInFlight) return;
+  statusRefreshInFlight = true;
   try {
     const r = await fetch('/api/status', {headers: headers()});
     if (r.status === 401) { showToken(); return; }
@@ -308,6 +324,7 @@ async function refreshStatus() {
     renderStatus(s);
     hideToken();
   } catch (e) { /* transient */ }
+  finally { statusRefreshInFlight = false; }
 }
 
 async function loadConfig() {
@@ -420,15 +437,37 @@ function switchTab(name) {
 
 async function loadStats() {
   try {
-    const r = await fetch('/api/stats', {headers: headers()});
+    const r = await fetch('/api/stats?limit=' + statsLimit + '&offset=' + statsOffset, {headers: headers()});
     if (r.status === 401) { showToken(); return; }
     if (!r.ok) return;
     const s = await r.json();
+    statsTotal = s.per_user_total ?? s.active_users ?? 0;
+    if (Object.keys(s.per_user || {}).length === 0 && statsOffset > 0 && statsOffset >= statsTotal) {
+      statsOffset = Math.max(0, statsOffset - statsLimit);
+      return loadStats();
+    }
     document.getElementById('stat-messages').textContent = s.total_messages;
+    document.getElementById('stat-all-time').textContent = s.all_time_messages ?? s.total_messages;
     document.getElementById('stat-users').textContent = s.active_users;
     document.getElementById('stat-tokens').textContent = s.total_tokens_in + ' / ' + s.total_tokens_out;
     renderConversations(s.per_user || {});
+    updatePageControls();
   } catch (e) { /* transient */ }
+}
+
+function changePage(direction) {
+  const next = Math.max(0, statsOffset + direction * statsLimit);
+  if (next === statsOffset) return;
+  statsOffset = next;
+  loadStats();
+}
+
+function updatePageControls() {
+  const start = statsTotal === 0 ? 0 : statsOffset + 1;
+  const end = Math.min(statsOffset + statsLimit, statsTotal);
+  document.getElementById('page-info').textContent = start + '–' + end + ' of ' + statsTotal;
+  document.getElementById('prev-page').disabled = statsOffset <= 0;
+  document.getElementById('next-page').disabled = statsOffset + statsLimit >= statsTotal;
 }
 
 function renderConversations(perUser) {
@@ -523,12 +562,35 @@ _TOKEN_KEY = web.AppKey("token", str)
 
 @web.middleware
 async def _auth_middleware(request, handler):
-    token = request.app[_TOKEN_KEY]
-    if token:
-        auth = request.headers.get("Authorization", "")
-        if auth != f"Bearer {token}" and request.query.get("token") != token:
-            return web.json_response({"error": "unauthorized"}, status=401)
-    return await handler(request)
+    # The page must be reachable without a token so a first-time user can
+    # enter one. Every JSON/API endpoint remains protected.
+    if request.path not in ("/", "/healthz", "/readyz") and request.app[_TOKEN_KEY]:
+        token = request.app[_TOKEN_KEY]
+        # compare_digest() raises for non-ASCII str values. Compare bytes so a
+        # malformed Authorization header produces a normal 401, not a 500.
+        auth = request.headers.get("Authorization", "").encode("utf-8", "surrogateescape")
+        expected = f"Bearer {token}".encode("utf-8", "surrogateescape")
+        if hmac.compare_digest(auth, expected):
+            response = await handler(request)
+        else:
+            response = web.json_response({"error": "unauthorized"}, status=401)
+    else:
+        response = await handler(request)
+
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; "
+        "script-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: blob:; "
+        "connect-src 'self'; "
+        "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; "
+        "form-action 'self'"
+    )
+    return response
 
 
 async def _index(request):
@@ -567,7 +629,7 @@ async def _get_config(request):
 async def _put_config(request):
     try:
         data = await request.json()
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, UnicodeDecodeError):
         return web.json_response({"error": "invalid JSON body"}, status=400)
 
     if not isinstance(data, dict):
@@ -583,24 +645,66 @@ async def _put_config(request):
 
 async def _reset_config(request):
     bot = request.app[_BOT_KEY]
-    bot.reset_runtime_config()
+    await bot.reset_runtime_config_and_detect_model()
     return web.json_response(bot.get_runtime_config())
+
+
+async def _healthz(_request):
+    """Liveness: the web process is running."""
+    return web.json_response({"ok": True})
+
+
+async def _readyz(request):
+    """Readiness: dependencies are reachable. Public but intentionally minimal."""
+    try:
+        ready = await request.app[_BOT_KEY].readiness()
+    except Exception:
+        ready = False
+    return web.json_response({"ready": ready}, status=200 if ready else 503)
+
+
+async def _metrics(request):
+    bot = request.app[_BOT_KEY]
+    snapshot = bot.metrics.snapshot()
+    snapshot["model_error"] = bot.model_error
+    return web.json_response(snapshot)
+
+
+def _query_int(request, name: str, default: int, minimum: int, maximum: int) -> int:
+    raw = request.query.get(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be an integer")
+    if not minimum <= value <= maximum:
+        raise ValueError(f"{name} must be between {minimum} and {maximum}")
+    return value
 
 
 async def _stats(request):
     bot = request.app[_BOT_KEY]
-    return web.json_response(bot.get_stats())
+    try:
+        limit = _query_int(request, "limit", 50, 1, 200)
+        offset = _query_int(request, "offset", 0, 0, 1_000_000)
+    except ValueError as exc:
+        return web.json_response({"error": str(exc)}, status=400)
+    return web.json_response(bot.get_stats(limit=limit, offset=offset))
 
 
 async def _reset_conversation(request):
     bot = request.app[_BOT_KEY]
     try:
         data = await request.json()
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, UnicodeDecodeError):
         return web.json_response({"error": "invalid JSON"}, status=400)
-    sender = (data or {}).get("sender", "").strip()
-    if not sender:
+    if not isinstance(data, dict):
+        return web.json_response({"error": "expected a JSON object"}, status=400)
+    sender = data.get("sender", "")
+    if not isinstance(sender, str) or not sender.strip():
         return web.json_response({"error": "sender is required"}, status=400)
+    sender = sender.strip()
     count = bot.clear_sender_history(sender)
     return web.json_response({"sender": sender, "cleared": count})
 
@@ -609,11 +713,14 @@ async def _pull_model(request):
     bot = request.app[_BOT_KEY]
     try:
         data = await request.json()
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, UnicodeDecodeError):
         return web.json_response({"error": "invalid JSON"}, status=400)
-    name = (data or {}).get("name", "").strip()
-    if not name:
+    if not isinstance(data, dict):
+        return web.json_response({"error": "expected a JSON object"}, status=400)
+    name = data.get("name", "")
+    if not isinstance(name, str) or not name.strip():
         return web.json_response({"error": "model name is required"}, status=400)
+    name = name.strip()
     ok = await bot.pull_model(name)
     if not ok:
         return web.json_response({"error": f"pull failed for '{name}'"}, status=500)
@@ -630,7 +737,11 @@ async def _unlink_account(request):
 
 async def _reset_all(request):
     bot = request.app[_BOT_KEY]
-    await bot.reset_all()
+    if not await bot.reset_all():
+        return web.json_response(
+            {"error": "could not unlink the Signal account; no local data was cleared"},
+            status=500,
+        )
     return web.json_response({"reset": True})
 
 
@@ -639,6 +750,9 @@ def create_app(bot, token=None):
     app[_BOT_KEY] = bot
     app[_TOKEN_KEY] = token or ""
     app.router.add_get("/", _index)
+    app.router.add_get("/healthz", _healthz)
+    app.router.add_get("/readyz", _readyz)
+    app.router.add_get("/api/metrics", _metrics)
     app.router.add_get("/api/status", _status)
     app.router.add_get("/api/link/qr", _link_qr)
     app.router.add_get("/api/models", _models)

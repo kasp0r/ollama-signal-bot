@@ -145,12 +145,31 @@ Most configuration is done in the **web UI** (Settings tab) and persists across 
 | `SIGNAL_PHONE_NUMBER` | No | auto-detect | The bot's Signal number (auto-detected after linking) |
 | `OLLAMA_URL` | No | `http://ollama:11434` | Ollama URL (see below) |
 | `OLLAMA_MODEL` | No | auto-detect | Model name (e.g. `gemma4:latest`) |
-| `OLLAMA_TEMPERATURE` | No | `0.7` | Sampling temperature (0.0-1.0) |
+| `OLLAMA_TEMPERATURE` | No | `0.7` | Sampling temperature (0.0-2.0) |
 | `SYSTEM_PROMPT` | No | `You are a helpful assistant.` | System prompt for every reply |
 | `ALLOWED_SENDERS` | No | `*` | `*` = everyone, or comma-separated numbers |
 | `ALLOWED_ADMINS` | No | `*` | Who can run admin commands (`*` = everyone, or numbers) |
-| `WEBUI_TOKEN` | No | (none) | Secret required to use the web UI (empty = no auth) |
+| `WEBUI_TOKEN` | No | random | Secret required to use the web UI (empty = auto-generate and print to logs) |
 | `WEBUI_PORT` | No | `8000` | Host port for the web UI |
+| `LOG_FORMAT` | No | `text` | `text` or `json` (structured logs with message IDs) |
+| `STT_URL` | No | empty | Whisper service URL; set with `TTS_URL` to enable voice |
+| `TTS_URL` | No | empty | Piper service URL; set with `STT_URL` to enable voice |
+| `MESSAGE_WORKERS` | No | `4` | Concurrent message workers; each sender remains ordered |
+| `MESSAGE_QUEUE_SIZE` | No | `100` | Maximum queued messages before busy responses are sent |
+| `MAX_AUDIO_BYTES` | No | `26214400` | Maximum downloaded/decoded voice-note size (25 MiB) |
+| `MAX_AUDIO_SECONDS` | No | `120` | Transcription duration cap requested by the bot and defaulted by STT |
+| `MAX_AUDIO_SECONDS_LIMIT` | No | `300` | Hard server-side STT cap; callers cannot bypass it |
+| `MAX_WAV_BYTES` | No | `268435456` | Emergency cap for decoded WAV output (256 MiB) |
+| `MAX_CONCURRENT_TRANSCRIPTIONS` | No | `2` | Maximum concurrent STT conversions/transcriptions |
+| `TRANSCRIPTION_QUEUE_TIMEOUT_SECONDS` | No | `30` | Maximum wait for an STT worker slot |
+| `PIPER_TIMEOUT_SECONDS` | No | `120` | Maximum time for one Piper synthesis |
+| `MAX_TTS_AUDIO_BYTES` | No | `52428800` | Maximum generated PCM audio per synthesis (50 MiB, TTS service) |
+| `MAX_TTS_WAV_BYTES` | No | `78643200` | Maximum decoded WAV accepted from TTS (75 MiB, bot) |
+| `MAX_TTS_RESPONSE_BYTES` | No | `105906176` | Maximum base64 TTS HTTP response body (101 MiB) |
+| `MAX_STT_RESPONSE_BYTES` | No | `65536` | Maximum STT JSON response body (64 KiB) |
+| `MAX_DEPENDENCY_RESPONSE_BYTES` | No | `8388608` | Maximum dependency/health response body (8 MiB) |
+| `MAX_CONCURRENT_SYNTHESIS` | No | `2` | Maximum simultaneous Piper processes |
+| `MAX_TTS_CACHE_BYTES` | No | `268435456` | Maximum persistent TTS cache size (256 MiB, LRU-pruned) |
 
 ### Ollama: Docker or your own?
 
@@ -194,6 +213,24 @@ across restarts (stored in the `bot-data` volume).
 By default the UI is bound to `127.0.0.1` (localhost only). A random access
 token is generated at startup and printed to the logs (`docker compose logs
 ollama-signal-bot`). To use a fixed token instead, set `WEBUI_TOKEN` in `.env`.
+The token is logged only when it is first generated; after that it is read
+from the persistent `webui-token` file without being printed again.
+
+The **Conversations** tab is paginated. Statistics distinguish messages
+currently retained by the history limit from all-time messages; token totals
+are persisted in SQLite. Per-user `/verbose` and `/voice` preferences also
+survive restarts.
+
+### Observability
+
+- `GET /healthz` — public liveness probe.
+- `GET /readyz` — public readiness probe (Signal API, Ollama, account, model).
+- `GET /api/metrics` — authenticated counters, gauges, and latency histograms
+  (queue depth, message latency, STT/TTS failures, model errors, cache size).
+- Set `LOG_FORMAT=json` for structured logs with per-message correlation IDs.
+
+Model availability is revalidated after failures; the current model and any
+recovery error are shown in the Web UI.
 
 ## Bot commands
 
@@ -241,6 +278,11 @@ Signal app  ⇄  signal-cli-rest-api  ⇄  bot  ⇄  Ollama
 2. The bot polls the REST API (`http://localhost:18080`) for new messages.
 3. It sends the message (plus conversation history) to Ollama and returns the reply.
 
+Incoming messages enter a bounded queue with a fixed worker pool. Different
+senders can be processed concurrently, while per-sender locks preserve message
+order and prevent conversation-history races. If the queue is full, the sender
+receives a busy response rather than causing unbounded memory growth.
+
 ## Voice notes
 
 The bot can **transcribe incoming voice notes** and **reply with spoken audio**,
@@ -249,14 +291,19 @@ entirely on your own machine — no cloud APIs. It uses two local services:
 - **STT** — [faster-whisper](https://github.com/SYSTRAN/faster-whisper) (transcription)
 - **TTS** — [Piper](https://github.com/rhasspy/piper) (speech synthesis)
 
-Both are bundled in Docker Compose under the `voice` profile. Start them with:
+Both are bundled in Docker Compose under the `voice` profile. To enable voice,
+set these in `.env` and start the profile:
+
+```bash
+STT_URL=http://stt:8090
+TTS_URL=http://tts:8091
+```
 
 ```bash
 docker compose --profile voice up -d
 ```
 
-The default `STT_URL` / `TTS_URL` point at these bundled services. To disable
-voice, leave them empty.
+Leave both URLs empty for a text-only bot (the default).
 
 ### How it works
 
@@ -294,6 +341,16 @@ follow-up text messages can reference what was said.
   extend `VOICE_BY_LANGUAGE` in `tts/server.py` and add voice models to support
   more languages).
 - Voice notes longer than **120 seconds** (`MAX_AUDIO_SECONDS`) are rejected.
+  The bot sends this limit with each request, and the STT service enforces it
+  even if a direct caller omits it. `MAX_AUDIO_SECONDS_LIMIT` sets the
+  absolute server-side maximum; ffmpeg also stops decoding at that boundary.
+- Audio downloads and STT input are capped by `MAX_AUDIO_BYTES`; oversized audio
+  is rejected before base64 transcription work.
+- TTS results are cached atomically and pruned least-recently-used when
+  `MAX_TTS_CACHE_BYTES` is exceeded.
+- Piper synthesis has configurable time and output limits
+  (`PIPER_TIMEOUT_SECONDS`, `MAX_TTS_AUDIO_BYTES`). Output is bounded while
+  Piper runs, and `MAX_CONCURRENT_SYNTHESIS` limits simultaneous processes.
 - You can change the STT/TTS service URLs in the web UI **Settings** tab.
 
 ### Performance & configuration
@@ -319,9 +376,11 @@ follow-up text messages can reference what was said.
 - **Localhost-only ports** — the Signal API and Ollama bind to `127.0.0.1`, so they're not exposed to your LAN.
 - **Sender allowlist** (`ALLOWED_SENDERS`) — controls who can message the bot.
 - **Admin allowlist** (`ALLOWED_ADMINS`) — controls who can change models, limits, and view config.
-- **Rate limiting** — 10 messages per minute per sender.
+- **Rate limiting** — 10 messages per minute per sender; unauthorized senders receive at most one denial per window.
 - **Message length caps** — prompts and responses are truncated to avoid abuse.
-- **Non-root container** — the bot runs as an unprivileged user.
+- **Bounded internal responses** — STT/TTS and dependency responses have size limits, and TTS audio is validated as a mono 16-bit WAV before use.
+- **Least-privilege containers** — bot, STT, and TTS run as non-root users with read-only root filesystems, dropped capabilities, and `no-new-privileges`.
+- **Pinned, audited builds** — Python base images and dependencies are pinned; CI builds all images and runs `pip-audit`.
 
 ## Troubleshooting
 

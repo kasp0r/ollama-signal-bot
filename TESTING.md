@@ -12,9 +12,15 @@ Signal account. It assumes Docker + Docker Compose are installed.
 cp .env.example .env
 ```
 
-Defaults are fine for testing. Relevant voice settings (already defaulted):
+Defaults are fine for testing except that voice must be enabled explicitly.
+Set these in `.env`:
 
-| Variable | Default | Meaning |
+```bash
+STT_URL=http://stt:8090
+TTS_URL=http://tts:8091
+```
+
+| Variable | Value | Meaning |
 |---|---|---|
 | `STT_URL` | `http://stt:8090` | Whisper transcription service (empty = voice disabled) |
 | `TTS_URL` | `http://tts:8091` | Piper speech service (empty = voice disabled) |
@@ -94,7 +100,27 @@ Send messages to the bot's number from another Signal account (one-to-one chat).
 | 16 | Overview tab | STT + TTS status rows appear (green when healthy) |
 | 17 | Settings tab | STT URL / TTS URL fields present; edit + Save persists across restart |
 
-## 6. Useful debugging commands
+## 6. Automated integration tests
+
+The default suite includes an end-to-end voice pipeline test that uses real
+ffmpeg and the actual STT/TTS HTTP service code (model inference is stubbed):
+
+```bash
+pytest -q
+```
+
+To exercise the real Piper and Whisper models, start the voice profile and run
+the optional model test:
+
+```bash
+docker compose --profile voice up -d stt tts
+RUN_REAL_MODEL_TESTS=1 \
+STT_URL=http://127.0.0.1:8090 \
+TTS_URL=http://127.0.0.1:8091 \
+pytest -q tests/test_real_models.py
+```
+
+## 7. Useful debugging commands
 
 ```bash
 # Follow all logs
@@ -113,7 +139,7 @@ curl -s -X POST http://127.0.0.1:8091/synthesize \
   -d '{"text":"Hello there","language":"en"}'
 ```
 
-## 7. Known limitations (expected, not bugs)
+## 8. Known limitations (expected, not bugs)
 
 - **No live calls** — this is asynchronous voice-note interaction only.
 - **English voice by default** — non-English audio is transcribed but spoken back
@@ -121,7 +147,7 @@ curl -s -X POST http://127.0.0.1:8091/synthesize \
 - **CPU transcription latency** — a short note takes ~2–5s with the `small`
   model. Uncomment the NVIDIA `deploy` block for the `stt` service to speed it up.
 
-## 8. Tear down
+## 9. Tear down
 
 ```bash
 docker compose --profile voice --profile ollama down
